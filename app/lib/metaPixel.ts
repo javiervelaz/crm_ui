@@ -58,3 +58,16 @@ export function trackPixel(evento: string, data: Record<string, unknown>, eventI
   if (eventId) fbq('track', evento, data, { eventID: eventId });
   else fbq('track', evento, data);
 }
+
+/**
+ * Evento propio del Pixel (no estándar) para medir el embudo del alta:
+ * cuánta gente llega al formulario y cuánta empieza a completarlo.
+ * Devuelve true si el Pixel ya estaba cargado y el evento salió.
+ */
+export function trackPixelCustom(evento: string, data: Record<string, unknown> = {}): boolean {
+  if (typeof window === 'undefined') return false;
+  const fbq = (window as unknown as { fbq?: Fbq }).fbq;
+  if (typeof fbq !== 'function') return false;
+  fbq('trackCustom', evento, data);
+  return true;
+}

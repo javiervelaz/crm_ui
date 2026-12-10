@@ -4,6 +4,8 @@
 import { useEffect, useRef, useState, FormEvent, Suspense } from 'react';
 import Image from 'next/image';
 import { registerSaasCliente, PlanTier } from '@/app/lib/saas.api';
+import { trackPixelCustom } from '@/app/lib/metaPixel';
+import { passwordValida, REGLAS_PASSWORD } from '@/app/lib/passwordPolicy';
 import { useTiers } from '@/app/lib/useTiers';
 import { beneficiosDe, esContratable, esPagable, etiquetaPrecio } from '@/app/lib/planBeneficios';
 import { useRubros } from '@/app/lib/useRubros';
@@ -35,11 +37,8 @@ function SaasLandingPage() {
   );
 
   const [comercioNombre, setComercioNombre] = useState('');
-  const [cuit, setCuit] = useState('');
   const [adminNombre, setAdminNombre] = useState('');
-  const [adminApellido, setAdminApellido] = useState('');
   const [adminEmail, setAdminEmail] = useState('');
-  const [adminDni, setAdminDni] = useState('');
   const [telefono, setTelefono] = useState('');
   const [password, setPassword] = useState('');
 
@@ -48,7 +47,7 @@ function SaasLandingPage() {
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [emailVerificacion, setEmailVerificacion] = useState('');
-  const [aceptaTerminos, setAceptaTerminos] = useState(false);
+  const [verPassword, setVerPassword] = useState(false);
   const [rubro, setRubro] = useState('');
 
   // Rubro: define qué módulos recibe la cuenta. La landing de cada vertical
@@ -60,6 +59,43 @@ function SaasLandingPage() {
   }, [rubros, rubroParam, rubro]);
 
   const formRef = useRef<HTMLDivElement | null>(null);
+
+  // Tráfico de Meta: el formulario va arriba (justo después del hero) y el
+  // hero se acorta. Para el resto de las visitas la página queda como estaba.
+  const utmSource = (searchParams.get('utm_source') || '').toLowerCase();
+  const desdeAnuncio =
+    !!searchParams.get('fbclid') || ['facebook', 'instagram', 'fb', 'ig'].includes(utmSource);
+
+  // Embudo del alta: FormularioVisto (llegó al formulario) y
+  // FormularioIniciado (tocó el primer campo). Una vez por visita.
+  const formVistoRef = useRef(false);
+  const formIniciadoRef = useRef(false);
+  const eventoUnaVez = (ref: { current: boolean }, evento: string, reintentos = 3) => {
+    if (ref.current) return;
+    if (trackPixelCustom(evento, { plan: selectedPlan })) {
+      ref.current = true;
+    } else if (reintentos > 0) {
+      // El Pixel carga después de la hidratación.
+      setTimeout(() => eventoUnaVez(ref, evento, reintentos - 1), 1500);
+    }
+  };
+
+  useEffect(() => {
+    const el = formRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          eventoUnaVez(formVistoRef, 'FormularioVisto');
+          obs.disconnect();
+        }
+      },
+      { threshold: 0.2 }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Precios y beneficios del rubro elegido (cambian por rubro)
   const { tiers, loading: tiersLoading, error: tiersError } = useTiers(rubro || null);
@@ -89,16 +125,22 @@ function SaasLandingPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
 
-    if (!aceptaTerminos) {
-      setStatus('error');
-      setErrorMessage('Tenés que aceptar los términos y condiciones.');
-      return;
-    }
-
     if (!rubro) {
       setStatus('error');
       setErrorMessage('Elegí el rubro de tu negocio.');
       setFieldError('rubro');
+      return;
+    }
+
+    // Un solo campo "Tu nombre": la API pide nombre y apellido (NOT NULL, mín. 2).
+    // Primera palabra = nombre, el resto = apellido; con una sola palabra se repite.
+    const [nombre, ...resto] = adminNombre.trim().split(/\s+/);
+    const apellido = resto.join(' ') || nombre;
+
+    if (!passwordValida(password)) {
+      setStatus('error');
+      setErrorMessage('La contraseña tiene que cumplir los requisitos de abajo del campo.');
+      setFieldError('password');
       return;
     }
 
@@ -107,11 +149,14 @@ function SaasLandingPage() {
     setFieldError(null);
 
     try {
+      // CUIT y DNI ya no se piden en el alta: el CUIT se exige antes del primer
+      // pedido (cuitMiddleware) y se carga desde el panel. Crear la cuenta
+      // implica aceptar los términos (se muestra la leyenda junto al botón).
       const res = await registerSaasCliente({
         plan: selectedPlan,
-        comercioNombre, cuit, adminNombre, adminApellido,
-        adminEmail, adminDni, telefono, password,
-        aceptaTerminos, rubro,
+        comercioNombre, adminNombre: nombre, adminApellido: apellido,
+        adminEmail, telefono, password,
+        aceptaTerminos: true, rubro,
       });
 
       // Sin sesión inmediata: la cuenta nace en PENDIENTE_VERIFICACION y el
@@ -166,9 +211,9 @@ function SaasLandingPage() {
   }
 
   return (
-    <main className="min-h-screen bg-brand-50 text-brand-900">
+    <main className="flex min-h-screen flex-col bg-brand-50 text-brand-900">
       {/* HERO */}
-      <section className="bg-brand-800 text-white">
+      <section className={`bg-brand-800 text-white ${desdeAnuncio ? 'order-1' : ''}`}>
         {/* Navbar con logo */}
         <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
           <Image
@@ -187,7 +232,11 @@ function SaasLandingPage() {
           </button>
         </div>
 
-        <div className="mx-auto flex max-w-6xl flex-col gap-10 px-6 py-16 lg:flex-row lg:items-center lg:py-20">
+        <div
+          className={`mx-auto flex max-w-6xl flex-col gap-10 px-6 lg:flex-row lg:items-center lg:py-20 ${
+            desdeAnuncio ? 'py-8' : 'py-16'
+          }`}
+        >
           {/* Texto */}
           <div className="flex-1 space-y-6">
             <p className="inline-flex items-center rounded-full bg-brand-700 px-3 py-1 text-sm text-white/70">
@@ -226,8 +275,8 @@ function SaasLandingPage() {
             </p>
           </div>
 
-          {/* Mockup sencillo usando tus pantallas */}
-          <div className="flex-1">
+          {/* Mockup sencillo usando tus pantallas (en celular, con tráfico de anuncio, se oculta para llegar antes al formulario) */}
+          <div className={`flex-1 ${desdeAnuncio ? 'hidden lg:block' : ''}`}>
             <div className="mx-auto max-w-md space-y-4">
               <div className="rounded-xl bg-white/5 p-4 shadow-lg ring-1 ring-white/10 backdrop-blur">
                 <p className="mb-2 text-sm font-semibold text-white/80">
@@ -284,7 +333,7 @@ function SaasLandingPage() {
       </section>
 
       {/* BENEFICIOS */}
-      <section className="border-b border-brand-200 bg-white">
+      <section className={`border-b border-brand-200 bg-white ${desdeAnuncio ? 'order-3' : ''}`}>
         <div className="mx-auto flex max-w-5xl flex-col gap-8 px-6 py-12 md:flex-row">
           <div className="md:w-1/3">
             <h2 className="text-xl font-semibold text-brand-800">
@@ -337,7 +386,7 @@ function SaasLandingPage() {
       </section>
 
       {/* PLANES */}
-      <section className="bg-brand-800 py-14 text-white">
+      <section className={`bg-brand-800 py-14 text-white ${desdeAnuncio ? 'order-4' : ''}`}>
         <div className="mx-auto max-w-5xl px-6">
           <div className="mb-8 text-center">
             <h2 className="font-display text-2xl font-semibold">Planes para tu comercio</h2>
@@ -428,23 +477,26 @@ function SaasLandingPage() {
       </section>
 
       {/* FORMULARIO DE REGISTRO */}
-      <section ref={formRef} className="bg-white py-14">
+      <section ref={formRef} className={`bg-white py-14 ${desdeAnuncio ? 'order-2' : ''}`}>
         <div className="mx-auto max-w-3xl px-6">
           <div className="mb-6 text-center">
             <h2 className="font-display text-2xl font-semibold text-brand-800">
               Crear cuenta {PLAN_LABELS[selectedPlan]}
             </h2>
             <p className="mt-2 text-sm text-brand-300">
-              Completá los datos de tu comercio. Vamos a crear un usuario
-              administrador para que empieces a usar el CRM.
+              {selectedPlan === 'FREE'
+                ? 'Gratis y sin tarjeta. Te mandamos un mail para activar la cuenta.'
+                : 'Completá los datos de tu comercio. Vamos a crear un usuario administrador para que empieces a usar el CRM.'}
             </p>
           </div>
 
           <form
             onSubmit={handleSubmit}
+            onFocusCapture={() => eventoUnaVez(formIniciadoRef, 'FormularioIniciado')}
             className="space-y-6 rounded-2xl border border-brand-200 bg-brand-50 p-6 shadow-sm"
           >
-            {/* Plan seleccionado (solo lectura) */}
+            {/* Plan seleccionado (solo lectura): en FREE ya lo dice el título */}
+            {selectedPlan !== 'FREE' && (
             <div>
               <label className="block text-xs font-semibold uppercase tracking-wide text-brand-300">
                 Plan seleccionado
@@ -453,6 +505,7 @@ function SaasLandingPage() {
                 {PLAN_LABELS[selectedPlan]}
               </div>
             </div>
+            )}
 
             {/* Rubro del negocio */}
             <div>
@@ -492,114 +545,95 @@ function SaasLandingPage() {
               )}
             </div>
 
-            {/* Datos del comercio */}
+            {/* Datos del alta: comercio, contacto y acceso */}
             <div className="grid gap-4 md:grid-cols-2">
               <div className="md:col-span-2">
-                <label className="block text-sm font-medium text-brand-800">
+                <label htmlFor="comercio" className="block text-sm font-medium text-brand-800">
                   Nombre del comercio
                 </label>
                 <input
+                  id="comercio"
                   type="text"
+                  autoComplete="organization"
                   value={comercioNombre}
                   onChange={(e) => setComercioNombre(e.target.value)}
                   required
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-base shadow-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium text-brand-800">
-                  CUIT <span className="font-normal text-brand-600">(opcional por ahora)</span>
+                <label htmlFor="nombre" className="block text-sm font-medium text-brand-800">
+                  Tu nombre
                 </label>
                 <input
+                  id="nombre"
                   type="text"
-                  inputMode="numeric"
-                  value={cuit}
-                  onChange={(e) => setCuit(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
+                  autoComplete="name"
+                  value={adminNombre}
+                  onChange={(e) => setAdminNombre(e.target.value)}
+                  required
+                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-base shadow-sm focus:border-brand-600 focus:outline-none"
                 />
-                <p className="mt-1 text-xs text-brand-600">
-                  Lo vas a necesitar para tomar tu primer pedido. Podés cargarlo después, desde tu panel.
-                </p>
               </div>
               <div>
-                <label className="block text-sm font-medium text-brand-800">
-                  Celular / WhatsApp de contacto
+                <label htmlFor="telefono" className="block text-sm font-medium text-brand-800">
+                  Celular / WhatsApp
                 </label>
                 <input
+                  id="telefono"
                   type="tel"
+                  autoComplete="tel"
                   value={telefono}
                   onChange={(e) => setTelefono(e.target.value)}
                   required
                   placeholder="3512345678"
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            {/* Datos del usuario admin */}
-            <div className="grid gap-4 md:grid-cols-2">
-              <div>
-                <label className="block text-sm font-medium text-brand-800">
-                  Nombre (admin)
-                </label>
-                <input
-                  type="text"
-                  value={adminNombre}
-                  onChange={(e) => setAdminNombre(e.target.value)}
-                  required
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-base shadow-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium text-brand-800">
-                  Apellido (admin)
+                <label htmlFor="email" className="block text-sm font-medium text-brand-800">
+                  Email
                 </label>
                 <input
-                  type="text"
-                  value={adminApellido}
-                  onChange={(e) => setAdminApellido(e.target.value)}
-                  required
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-brand-800">
-                  Email (usuario administrador)
-                </label>
-                <input
+                  id="email"
                   type="email"
+                  autoComplete="email"
                   value={adminEmail}
                   onChange={(e) => setAdminEmail(e.target.value)}
                   required
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-base shadow-sm focus:border-brand-600 focus:outline-none"
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium text-brand-800">
-                  DNI (opcional)
-                </label>
-                <input
-                  type="text"
-                  value={adminDni}
-                  onChange={(e) => setAdminDni(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            {/* Password */}
-            <div className="grid gap-4 md:grid-cols-2">
-              <div>
-                <label className="block text-sm font-medium text-brand-800">
+                <label htmlFor="password" className="block text-sm font-medium text-brand-800">
                   Contraseña
                 </label>
-                <input
-                  type="password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                  className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 text-sm shadow-sm focus:border-brand-600 focus:outline-none"
-                />
+                <div className="relative">
+                  <input
+                    id="password"
+                    type={verPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                    aria-invalid={fieldError === 'password'}
+                    className="mt-1 w-full rounded-lg border border-brand-200 px-3 py-2 pr-16 text-base shadow-sm focus:border-brand-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setVerPassword((v) => !v)}
+                    className="absolute right-2 top-1/2 mt-0.5 -translate-y-1/2 px-2 text-xs font-medium text-brand-600"
+                  >
+                    {verPassword ? 'Ocultar' : 'Ver'}
+                  </button>
+                </div>
+                <ul className="mt-1 flex flex-wrap gap-x-3 text-xs">
+                  {REGLAS_PASSWORD.map((r) => (
+                    <li key={r.id} className={r.ok(password) ? 'text-green-600' : 'text-brand-300'}>
+                      {r.ok(password) ? '✓' : '•'} {r.texto}
+                    </li>
+                  ))}
+                </ul>
               </div>
             </div>
               {status === 'loading' && (
@@ -616,24 +650,16 @@ function SaasLandingPage() {
               <p className="text-sm text-red-600">{errorMessage}</p>
             )}
 
-            {/* Términos y condiciones */}
-            <label className="flex items-start gap-2 text-xs text-brand-300">
-              <input
-                type="checkbox"
-                checked={aceptaTerminos}
-                onChange={(e) => setAceptaTerminos(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-brand-200 text-brand-600 focus:ring-brand-600"
-              />
-              <span>
-                Acepto los términos y condiciones del servicio.
-              </span>
-            </label>
+            {/* Términos: crear la cuenta implica aceptarlos */}
+            <p className="text-xs text-brand-300">
+              Al crear la cuenta aceptás los términos y condiciones del servicio.
+            </p>
 
             {/* Submit */}
             <div className="flex items-center justify-end">
               <button
                 type="submit"
-                disabled={status === 'loading' || !aceptaTerminos || !rubro}
+                disabled={status === 'loading' || !rubro}
                 className="inline-flex items-center rounded-full bg-brand-600 px-6 py-2 text-sm font-semibold text-white shadow-brand hover:bg-brand-700 disabled:opacity-60"
               >
                 {status === 'loading' ? 'Creando cuenta...' : 'Crear mi cuenta'}
@@ -644,7 +670,7 @@ function SaasLandingPage() {
       </section>
 
       {/* CTA final */}
-      <section className="border-t border-brand-200 bg-brand-800 py-10">
+      <section className={`border-t border-brand-200 bg-brand-800 py-10 ${desdeAnuncio ? 'order-5' : ''}`}>
         <div className="mx-auto flex max-w-3xl flex-col items-center gap-4 px-6 text-center">
           <Image
             src="/assets/Logos/COUNTER CRM/COUNTER CRM Logo horizontal claro.png"
